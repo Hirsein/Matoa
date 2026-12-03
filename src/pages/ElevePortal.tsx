@@ -508,11 +508,23 @@ const isYoutubeUrl = (url: string): boolean => {
   return url.includes('youtube.com') || url.includes('youtu.be');
 };
 
+const ELEVE_TABS = ['modules', 'profile', 'certificat', 'logs', 'panneau'] as const;
+type EleveTab = (typeof ELEVE_TABS)[number];
+
 export const ElevePortal: React.FC = () => {
-  const { token, user, autoEcole, eleve } = useAuth();
+  const { token, user, autoEcole, eleve, syncSessionState } = useAuth();
   const { t, language } = useLanguage();
 
-  const [activeTab, setActiveTab] = useState<'modules' | 'profile' | 'certificat' | 'logs' | 'panneau'>('modules');
+  const initialTab: EleveTab =
+    user?.lastSessionState?.tab && (ELEVE_TABS as readonly string[]).includes(user.lastSessionState.tab)
+      ? (user.lastSessionState.tab as EleveTab)
+      : 'modules';
+  const [activeTab, setActiveTabState] = useState<EleveTab>(initialTab);
+
+  const setActiveTab = (tab: EleveTab) => {
+    setActiveTabState(tab);
+    syncSessionState({ tab });
+  };
 
   const [structuredProgression, setStructuredProgression] = useState<any[]>([]);
   const [eleveDetail, setEleveDetail] = useState<any>(eleve);
@@ -715,13 +727,45 @@ export const ElevePortal: React.FC = () => {
         setStructuredProgression(updatedProg);
         if (data.eleve) setEleveDetail(data.eleve);
 
-        // Set default active module if none selected or refresh activeModuleItem
+        // Restore exact level/module/lesson from lastSessionState, or resume at current unlocked incomplete module/lesson
         if (!activeModuleItem && updatedProg.length > 0) {
-          const firstUnlocked = updatedProg.find((sp: any) => !sp.isLocked) || updatedProg[0];
-          setActiveModuleItem(firstUnlocked);
-          setSelectedLessonIndex(0);
-          const firstLec = firstUnlocked.lecons?.[0];
-          setVideoCurrentTime(firstLec?.videoWatchTimeSeconds || 0);
+          const savedState = user?.lastSessionState;
+          let targetMod = savedState?.moduleId
+            ? updatedProg.find((sp: any) => sp.module._id === savedState.moduleId && !sp.isLocked)
+            : undefined;
+
+          if (!targetMod) {
+            targetMod =
+              updatedProg.find((sp: any) => !sp.isLocked && !sp.isValidated) ||
+              [...updatedProg].reverse().find((sp: any) => !sp.isLocked) ||
+              updatedProg[0];
+          }
+
+          const lecons = targetMod?.lecons || [];
+          let targetLessonIdx = -1;
+          if (savedState?.moduleId === targetMod?.module?._id) {
+            if (savedState?.leconId) {
+              const byId = lecons.findIndex((l: any) => l.lecon?._id === savedState.leconId && !l.isLessonLocked);
+              if (byId >= 0) targetLessonIdx = byId;
+            }
+            if (
+              targetLessonIdx < 0 &&
+              typeof savedState?.leconIndex === 'number' &&
+              lecons[savedState.leconIndex] &&
+              !lecons[savedState.leconIndex].isLessonLocked
+            ) {
+              targetLessonIdx = savedState.leconIndex;
+            }
+          }
+          if (targetLessonIdx < 0) {
+            const nextIncomplete = lecons.findIndex((l: any) => !l.isCompleted && !l.isLessonLocked);
+            targetLessonIdx = nextIncomplete >= 0 ? nextIncomplete : 0;
+          }
+
+          setActiveModuleItem(targetMod);
+          setSelectedLessonIndex(targetLessonIdx);
+          const targetLec = lecons[targetLessonIdx];
+          setVideoCurrentTime(targetLec?.videoWatchTimeSeconds || 0);
         } else if (activeModuleItem) {
           const refreshed = updatedProg.find((sp: any) => sp.module._id === activeModuleItem.module._id);
           if (refreshed) {
@@ -1287,8 +1331,19 @@ export const ElevePortal: React.FC = () => {
                   structuredProgression={structuredProgression}
                   onSelectModule={(item) => {
                     if (!item.isLocked && !isBlocked) {
+                      const lecons = item.lecons || [];
+                      const nextIncomplete = lecons.findIndex((l: any) => !l.isCompleted && !l.isLessonLocked);
+                      const targetIdx = nextIncomplete >= 0 ? nextIncomplete : 0;
+                      const targetLec = lecons[targetIdx];
                       setActiveModuleItem(item);
-                      setVideoCurrentTime(item.progression?.videoWatchTimeSeconds || 0);
+                      setSelectedLessonIndex(targetIdx);
+                      setVideoCurrentTime(targetLec?.videoWatchTimeSeconds || 0);
+                      syncSessionState({
+                        tab: 'modules',
+                        moduleId: item.module._id,
+                        leconId: targetLec?.lecon?._id,
+                        leconIndex: targetIdx,
+                      });
                     }
                   }}
                   activeModuleId={activeModuleItem?.module?._id}
@@ -1310,8 +1365,19 @@ export const ElevePortal: React.FC = () => {
                       key={item.module._id}
                       onClick={() => {
                         if (!item.isLocked && !isBlocked) {
+                          const lecons = item.lecons || [];
+                          const nextIncomplete = lecons.findIndex((l: any) => !l.isCompleted && !l.isLessonLocked);
+                          const targetIdx = nextIncomplete >= 0 ? nextIncomplete : 0;
+                          const targetLec = lecons[targetIdx];
                           setActiveModuleItem(item);
-                          setVideoCurrentTime(item.progression?.videoWatchTimeSeconds || 0);
+                          setSelectedLessonIndex(targetIdx);
+                          setVideoCurrentTime(targetLec?.videoWatchTimeSeconds || 0);
+                          syncSessionState({
+                            tab: 'modules',
+                            moduleId: item.module._id,
+                            leconId: targetLec?.lecon?._id,
+                            leconIndex: targetIdx,
+                          });
                         }
                       }}
                       className={`p-4 rounded-2xl border transition-all ${
@@ -1467,6 +1533,12 @@ export const ElevePortal: React.FC = () => {
                                 if (isLessonLocked) return;
                                 setSelectedLessonIndex(lIdx);
                                 setVideoCurrentTime(lecStatus.videoWatchTimeSeconds || 0);
+                                syncSessionState({
+                                  tab: 'modules',
+                                  moduleId: activeModuleItem.module._id,
+                                  leconId: lecStatus.lecon?._id,
+                                  leconIndex: lIdx,
+                                });
                               }}
                               className={`p-3 rounded-xl border text-left transition relative flex flex-col justify-between ${
                                 isLessonLocked

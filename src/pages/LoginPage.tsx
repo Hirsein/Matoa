@@ -7,7 +7,7 @@ import { parseJsonResponse } from '../lib/api';
 import { ShieldCheck, School, GraduationCap, Key, ArrowRight, AlertCircle, Sun, Moon, Globe } from 'lucide-react';
 
 export const LoginPage: React.FC = () => {
-  const { login } = useAuth();
+  const { login, sessionRevokedMessage, clearSessionRevokedMessage } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const { language, setLanguage, t } = useLanguage();
   
@@ -166,6 +166,27 @@ export const LoginPage: React.FC = () => {
               <span>{t('loginAdminTab')}</span>
             </button>
           </div>
+
+          {/* Session Revoked Notice */}
+          {sessionRevokedMessage && !error && (
+            <div className="mb-5 p-4 rounded-2xl text-xs flex items-start space-x-3 font-medium shadow-sm bg-amber-50 dark:bg-amber-950/60 border-2 border-amber-500/60 text-amber-900 dark:text-amber-200">
+              <AlertCircle className="w-5 h-5 mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div className="space-y-1 flex-1">
+                <p className="font-extrabold text-xs uppercase tracking-wider text-amber-700 dark:text-amber-300">
+                  {t('loginSessionRevokedTitle')}
+                </p>
+                <p className="leading-relaxed font-semibold">{sessionRevokedMessage}</p>
+              </div>
+              <button
+                type="button"
+                onClick={clearSessionRevokedMessage}
+                className="text-amber-700 dark:text-amber-300 hover:opacity-75 font-bold text-xs px-1"
+                aria-label="Close"
+              >
+                ✕
+              </button>
+            </div>
+          )}
 
           {/* Error Message */}
           {error && (

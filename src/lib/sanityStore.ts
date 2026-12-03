@@ -354,24 +354,93 @@ class InMemorySanityStore {
     }
   }
 
+  private lastUserSessionFetch = new Map<string, number>();
+
+  private buildSanityUserDoc(user: User) {
+    return {
+      _id: user._id,
+      _type: 'user' as const,
+      name: user.name,
+      email: user.email,
+      phone: user.phone,
+      role: user.role,
+      autoEcole: this.toWeakRef(user.autoEcole),
+      passwordHash: user.passwordHash,
+      isActive: user.isActive,
+      ...(user.activeSessionId !== undefined ? { activeSessionId: user.activeSessionId } : {}),
+      ...(user.activeSessionStartedAt !== undefined ? { activeSessionStartedAt: user.activeSessionStartedAt } : {}),
+      ...(user.lastSessionState !== undefined ? { lastSessionState: user.lastSessionState } : {}),
+      createdAt: user.createdAt,
+      updatedAt: user.updatedAt,
+    };
+  }
+
   public async syncUserToSanity(user: User) {
     if (!liveSanityClient) return;
     try {
-      await liveSanityClient.createOrReplace({
-        _id: user._id,
-        _type: 'user',
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        role: user.role,
-        autoEcole: this.toWeakRef(user.autoEcole),
-        passwordHash: user.passwordHash,
-        isActive: user.isActive,
-        createdAt: user.createdAt,
-        updatedAt: user.updatedAt,
-      });
+      await liveSanityClient.createOrReplace(this.buildSanityUserDoc(user));
     } catch (err) {
       console.warn('Sanity mutation sync warning (user):', err);
+    }
+  }
+
+  public async syncUserSessionToSanity(user: User) {
+    if (!liveSanityClient) return;
+    try {
+      await liveSanityClient
+        .patch(user._id)
+        .set({
+          activeSessionId: user.activeSessionId || '',
+          activeSessionStartedAt: user.activeSessionStartedAt || '',
+          ...(user.lastSessionState !== undefined ? { lastSessionState: user.lastSessionState } : {}),
+          updatedAt: user.updatedAt || new Date().toISOString(),
+        })
+        .commit();
+      this.lastUserSessionFetch.set(user._id, Date.now());
+    } catch {
+      // Fallback to createOrReplace if the user document does not yet exist in Sanity
+      await this.syncUserToSanity(user);
+    }
+  }
+
+  public async syncSingleUserSessionFromSanity(userId: string, maxAgeMs = 0): Promise<void> {
+    if (!liveSanityClient || !userId) return;
+    const now = Date.now();
+    const lastCheck = this.lastUserSessionFetch.get(userId) || 0;
+    if (maxAgeMs > 0 && now - lastCheck < maxAgeMs) {
+      return;
+    }
+
+    try {
+      const remote = await liveSanityClient.fetch<{
+        activeSessionId?: string;
+        activeSessionStartedAt?: string;
+        lastSessionState?: User['lastSessionState'];
+        isActive?: boolean;
+      } | null>(
+        `*[_type == "user" && _id == $id][0]{ activeSessionId, activeSessionStartedAt, lastSessionState, isActive }`,
+        { id: userId }
+      );
+      this.lastUserSessionFetch.set(userId, Date.now());
+      if (!remote) return;
+
+      const localUser = this.getUserById(userId);
+      if (!localUser) return;
+
+      if (typeof remote.activeSessionId === 'string') {
+        localUser.activeSessionId = remote.activeSessionId || undefined;
+      }
+      if (typeof remote.activeSessionStartedAt === 'string') {
+        localUser.activeSessionStartedAt = remote.activeSessionStartedAt || undefined;
+      }
+      if (remote.lastSessionState) {
+        localUser.lastSessionState = remote.lastSessionState;
+      }
+      if (typeof remote.isActive === 'boolean') {
+        localUser.isActive = remote.isActive;
+      }
+    } catch (err) {
+      console.warn('Sanity single user session fetch warning:', err);
     }
   }
 
@@ -407,19 +476,7 @@ class InMemorySanityStore {
   public async syncEleveToSanity(eleve: Eleve, user: User) {
     if (!liveSanityClient) return;
     try {
-      await liveSanityClient.createOrReplace({
-        _id: user._id,
-        _type: 'user',
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        role: user.role,
-        autoEcole: this.toWeakRef(user.autoEcole),
-        passwordHash: user.passwordHash,
-        isActive: user.isActive,
-        createdAt: user.createdAt,
-        updatedAt: user.updatedAt,
-      });
+      await liveSanityClient.createOrReplace(this.buildSanityUserDoc(user));
 
       await liveSanityClient.createOrReplace({
         _id: eleve._id,
@@ -452,6 +509,7 @@ class InMemorySanityStore {
         module: this.toWeakRef(prog.module),
         videoWatchTimeSeconds: prog.videoWatchTimeSeconds,
         hasCompletedVideo: prog.hasCompletedVideo,
+        leconProgressionsJson: JSON.stringify(prog.leconProgressions || {}),
         quizScore: prog.quizScore,
         quizAttemptCount: prog.quizAttemptCount,
         isModuleValidated: prog.isModuleValidated,
@@ -652,9 +710,15 @@ class InMemorySanityStore {
       }
 
       if (remoteUsers && remoteUsers.length > 0) {
-        const filtered = remoteUsers.filter(
-          (u) => !isDemoId(u._id) && u.email !== 'contact@conduitepassion.fr' && u.email !== 'admin@permiszen.fr'
-        );
+        const filtered = remoteUsers
+          .filter(
+            (u) => !isDemoId(u._id) && u.email !== 'contact@conduitepassion.fr' && u.email !== 'admin@permiszen.fr'
+          )
+          .map((u) => ({
+            ...u,
+            activeSessionId: u.activeSessionId || undefined,
+            activeSessionStartedAt: u.activeSessionStartedAt || undefined,
+          }));
         if (filtered.length > 0) this.users = filtered;
       }
 
@@ -675,10 +739,21 @@ class InMemorySanityStore {
       }
 
       if (remoteProgressions && remoteProgressions.length > 0) {
-        this.progressions = remoteProgressions.filter((pr) => {
-          const elId = typeof pr.eleve === 'string' ? pr.eleve : (pr.eleve as any)?._ref || (pr.eleve as any)?._id;
-          return elId && !isDemoId(elId) && !pr._id.startsWith('prog-00');
-        });
+        this.progressions = remoteProgressions
+          .filter((pr) => {
+            const elId = typeof pr.eleve === 'string' ? pr.eleve : (pr.eleve as any)?._ref || (pr.eleve as any)?._id;
+            return elId && !isDemoId(elId) && !pr._id.startsWith('prog-00');
+          })
+          .map((pr: any) => {
+            if (!pr.leconProgressions && typeof pr.leconProgressionsJson === 'string') {
+              try {
+                pr.leconProgressions = JSON.parse(pr.leconProgressionsJson);
+              } catch {
+                // ignore malformed JSON
+              }
+            }
+            return pr as ProgressionModule;
+          });
       }
 
       if (remoteLogs && remoteLogs.length > 0) this.logs = remoteLogs;

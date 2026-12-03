@@ -7987,6 +7987,7 @@ var InMemorySanityStore = class {
     this.logs = [];
     this.certificats = [];
     this.settings = { ...INITIAL_SETTINGS };
+    this.lastUserSessionFetch = /* @__PURE__ */ new Map();
     this.lastSyncTimestamp = 0;
     this.syncPromise = null;
   }
@@ -8166,24 +8167,76 @@ var InMemorySanityStore = class {
       console.warn("Sanity mutation sync warning (logActivite):", err);
     }
   }
+  buildSanityUserDoc(user) {
+    return {
+      _id: user._id,
+      _type: "user",
+      name: user.name,
+      email: user.email,
+      phone: user.phone,
+      role: user.role,
+      autoEcole: this.toWeakRef(user.autoEcole),
+      passwordHash: user.passwordHash,
+      isActive: user.isActive,
+      ...user.activeSessionId !== void 0 ? { activeSessionId: user.activeSessionId } : {},
+      ...user.activeSessionStartedAt !== void 0 ? { activeSessionStartedAt: user.activeSessionStartedAt } : {},
+      ...user.lastSessionState !== void 0 ? { lastSessionState: user.lastSessionState } : {},
+      createdAt: user.createdAt,
+      updatedAt: user.updatedAt
+    };
+  }
   async syncUserToSanity(user) {
     if (!liveSanityClient) return;
     try {
-      await liveSanityClient.createOrReplace({
-        _id: user._id,
-        _type: "user",
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        role: user.role,
-        autoEcole: this.toWeakRef(user.autoEcole),
-        passwordHash: user.passwordHash,
-        isActive: user.isActive,
-        createdAt: user.createdAt,
-        updatedAt: user.updatedAt
-      });
+      await liveSanityClient.createOrReplace(this.buildSanityUserDoc(user));
     } catch (err) {
       console.warn("Sanity mutation sync warning (user):", err);
+    }
+  }
+  async syncUserSessionToSanity(user) {
+    if (!liveSanityClient) return;
+    try {
+      await liveSanityClient.patch(user._id).set({
+        activeSessionId: user.activeSessionId || "",
+        activeSessionStartedAt: user.activeSessionStartedAt || "",
+        ...user.lastSessionState !== void 0 ? { lastSessionState: user.lastSessionState } : {},
+        updatedAt: user.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
+      }).commit();
+      this.lastUserSessionFetch.set(user._id, Date.now());
+    } catch {
+      await this.syncUserToSanity(user);
+    }
+  }
+  async syncSingleUserSessionFromSanity(userId, maxAgeMs = 0) {
+    if (!liveSanityClient || !userId) return;
+    const now = Date.now();
+    const lastCheck = this.lastUserSessionFetch.get(userId) || 0;
+    if (maxAgeMs > 0 && now - lastCheck < maxAgeMs) {
+      return;
+    }
+    try {
+      const remote = await liveSanityClient.fetch(
+        `*[_type == "user" && _id == $id][0]{ activeSessionId, activeSessionStartedAt, lastSessionState, isActive }`,
+        { id: userId }
+      );
+      this.lastUserSessionFetch.set(userId, Date.now());
+      if (!remote) return;
+      const localUser = this.getUserById(userId);
+      if (!localUser) return;
+      if (typeof remote.activeSessionId === "string") {
+        localUser.activeSessionId = remote.activeSessionId || void 0;
+      }
+      if (typeof remote.activeSessionStartedAt === "string") {
+        localUser.activeSessionStartedAt = remote.activeSessionStartedAt || void 0;
+      }
+      if (remote.lastSessionState) {
+        localUser.lastSessionState = remote.lastSessionState;
+      }
+      if (typeof remote.isActive === "boolean") {
+        localUser.isActive = remote.isActive;
+      }
+    } catch (err) {
+      console.warn("Sanity single user session fetch warning:", err);
     }
   }
   async deleteSanityDocument(docId) {
@@ -8216,19 +8269,7 @@ var InMemorySanityStore = class {
   async syncEleveToSanity(eleve, user) {
     if (!liveSanityClient) return;
     try {
-      await liveSanityClient.createOrReplace({
-        _id: user._id,
-        _type: "user",
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        role: user.role,
-        autoEcole: this.toWeakRef(user.autoEcole),
-        passwordHash: user.passwordHash,
-        isActive: user.isActive,
-        createdAt: user.createdAt,
-        updatedAt: user.updatedAt
-      });
+      await liveSanityClient.createOrReplace(this.buildSanityUserDoc(user));
       await liveSanityClient.createOrReplace({
         _id: eleve._id,
         _type: "eleve",
@@ -8259,6 +8300,7 @@ var InMemorySanityStore = class {
         module: this.toWeakRef(prog.module),
         videoWatchTimeSeconds: prog.videoWatchTimeSeconds,
         hasCompletedVideo: prog.hasCompletedVideo,
+        leconProgressionsJson: JSON.stringify(prog.leconProgressions || {}),
         quizScore: prog.quizScore,
         quizAttemptCount: prog.quizAttemptCount,
         isModuleValidated: prog.isModuleValidated,
@@ -8469,7 +8511,11 @@ var InMemorySanityStore = class {
       if (remoteUsers && remoteUsers.length > 0) {
         const filtered = remoteUsers.filter(
           (u) => !isDemoId(u._id) && u.email !== "contact@conduitepassion.fr" && u.email !== "admin@permiszen.fr"
-        );
+        ).map((u) => ({
+          ...u,
+          activeSessionId: u.activeSessionId || void 0,
+          activeSessionStartedAt: u.activeSessionStartedAt || void 0
+        }));
         if (filtered.length > 0) this.users = filtered;
       }
       if (remoteEleves && remoteEleves.length > 0) {
@@ -8488,6 +8534,14 @@ var InMemorySanityStore = class {
         this.progressions = remoteProgressions.filter((pr) => {
           const elId = typeof pr.eleve === "string" ? pr.eleve : pr.eleve?._ref || pr.eleve?._id;
           return elId && !isDemoId(elId) && !pr._id.startsWith("prog-00");
+        }).map((pr) => {
+          if (!pr.leconProgressions && typeof pr.leconProgressionsJson === "string") {
+            try {
+              pr.leconProgressions = JSON.parse(pr.leconProgressionsJson);
+            } catch {
+            }
+          }
+          return pr;
         });
       }
       if (remoteLogs && remoteLogs.length > 0) this.logs = remoteLogs;
@@ -8579,7 +8633,7 @@ function verifyJwtToken(token) {
     return null;
   }
 }
-function authMiddleware(req, res, next) {
+async function authMiddleware(req, res, next) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
     return res.status(401).json({ error: "Acc\xE8s non autoris\xE9. Jeton manquant." });
@@ -8588,6 +8642,22 @@ function authMiddleware(req, res, next) {
   const decoded = verifyJwtToken(token);
   if (!decoded) {
     return res.status(401).json({ error: "Session expir\xE9e ou jeton invalide." });
+  }
+  await inMemoryStore.ensureSynced();
+  const maxAgeMs = req.path === "/auth/me" || req.method !== "GET" ? 0 : 1e3;
+  await inMemoryStore.syncSingleUserSessionFromSanity(decoded.userId, maxAgeMs);
+  const user = inMemoryStore.getUserById(decoded.userId);
+  if (!user || !user.isActive) {
+    return res.status(403).json({ error: "Utilisateur introuvable ou suspendu.", isBlocked: true });
+  }
+  if (!inMemoryStore.settings.allowMultipleSessions) {
+    if (!decoded.sessionId || !user.activeSessionId || decoded.sessionId !== user.activeSessionId) {
+      return res.status(401).json({
+        error: "Votre session a \xE9t\xE9 ferm\xE9e car une nouvelle connexion a \xE9t\xE9 effectu\xE9e sur ce compte depuis un autre appareil ou navigateur.",
+        sessionReplaced: true,
+        isSessionRevoked: true
+      });
+    }
   }
   req.user = decoded;
   next();
@@ -8609,6 +8679,38 @@ function getRefId(item) {
   if (!item) return void 0;
   if (typeof item === "string") return item;
   return item._ref || item._id;
+}
+async function startExclusiveUserSession(user) {
+  const hadPreviousSession = Boolean(user.activeSessionId);
+  const sessionId = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  user.activeSessionId = sessionId;
+  user.activeSessionStartedAt = now;
+  user.updatedAt = now;
+  await inMemoryStore.syncUserSessionToSanity(user);
+  return {
+    sessionId,
+    hadPreviousSession,
+    lastSessionState: user.lastSessionState || null
+  };
+}
+async function updateUserLastSessionState(userId, statePatch, awaitSync = false) {
+  const user = inMemoryStore.getUserById(userId);
+  if (!user) return null;
+  const nextState = {
+    ...user.lastSessionState || {},
+    ...statePatch,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  user.lastSessionState = nextState;
+  user.updatedAt = nextState.updatedAt;
+  if (awaitSync) {
+    await inMemoryStore.syncUserSessionToSanity(user);
+  } else {
+    inMemoryStore.syncUserSessionToSanity(user).catch(() => {
+    });
+  }
+  return nextState;
 }
 var app = express();
 app.use((req, _res, next) => {
@@ -8671,21 +8773,25 @@ apiRouter.post("/auth/login", async (req, res) => {
       if (!user || user.passwordHash !== password) {
         return res.status(401).json({ error: "Identifiants Super Admin incorrects." });
       }
+      const { sessionId, hadPreviousSession, lastSessionState } = await startExclusiveUserSession(user);
       const token = signJwtToken({
         userId: user._id,
         email: user.email,
         name: user.name,
-        role: "SUPER_ADMIN" /* SUPER_ADMIN */
+        role: "SUPER_ADMIN" /* SUPER_ADMIN */,
+        sessionId
       });
       const log = inMemoryStore.addLog(user, "CONNEXION_UTILISATEUR" /* CONNEXION_UTILISATEUR */, "Connexion Super Admin Matoa");
       await inMemoryStore.syncLogToSanity(log);
       return res.json({
         token,
+        sessionReplacedPrevious: hadPreviousSession,
         user: {
           id: user._id,
           name: user.name,
           email: user.email,
-          role: "SUPER_ADMIN" /* SUPER_ADMIN */
+          role: "SUPER_ADMIN" /* SUPER_ADMIN */,
+          lastSessionState
         }
       });
     }
@@ -8703,24 +8809,33 @@ apiRouter.post("/auth/login", async (req, res) => {
           error: "Compte Auto-\xC9cole suspendu ou inactif. Veuillez contacter le support Matoa."
         });
       }
+      const { sessionId, hadPreviousSession, lastSessionState } = await startExclusiveUserSession(user);
       const token = signJwtToken({
         userId: user._id,
         email: user.email,
         name: user.name,
         role: "AUTO_ECOLE_ADMIN" /* AUTO_ECOLE_ADMIN */,
-        autoEcoleId: ae._id
+        autoEcoleId: ae._id,
+        sessionId
       });
-      const log = inMemoryStore.addLog(user, "CONNEXION_UTILISATEUR" /* CONNEXION_UTILISATEUR */, `Connexion Admin Auto-\xC9cole : ${ae.name}`, ae._id);
+      const log = inMemoryStore.addLog(
+        user,
+        "CONNEXION_UTILISATEUR" /* CONNEXION_UTILISATEUR */,
+        hadPreviousSession ? `Connexion Admin Auto-\xC9cole : ${ae.name} (session pr\xE9c\xE9dente d\xE9connect\xE9e)` : `Connexion Admin Auto-\xC9cole : ${ae.name}`,
+        ae._id
+      );
       await inMemoryStore.syncLogToSanity(log);
       return res.json({
         token,
+        sessionReplacedPrevious: hadPreviousSession,
         user: {
           id: user._id,
           name: user.name,
           email: user.email,
           role: "AUTO_ECOLE_ADMIN" /* AUTO_ECOLE_ADMIN */,
           autoEcoleId: ae._id,
-          autoEcoleName: ae.name
+          autoEcoleName: ae.name,
+          lastSessionState
         },
         autoEcole: ae
       });
@@ -8775,23 +8890,26 @@ apiRouter.post("/auth/login", async (req, res) => {
           isBlocked: true
         });
       }
+      const { sessionId, hadPreviousSession, lastSessionState } = await startExclusiveUserSession(user);
       const token = signJwtToken({
         userId: user._id,
         email: user.email,
         name: user.name,
         role: "ELEVE" /* ELEVE */,
         autoEcoleId: ae._id,
-        codeEleveUnique: eleveRecord.codeEleveUnique
+        codeEleveUnique: eleveRecord.codeEleveUnique,
+        sessionId
       });
       const log = inMemoryStore.addLog(
         user,
         "CONNEXION_UTILISATEUR" /* CONNEXION_UTILISATEUR */,
-        `Connexion de l'\xE9l\xE8ve ${user.name} (${eleveRecord.codeEleveUnique})`,
+        hadPreviousSession ? `Connexion de l'\xE9l\xE8ve ${user.name} (${eleveRecord.codeEleveUnique}) (session pr\xE9c\xE9dente d\xE9connect\xE9e)` : `Connexion de l'\xE9l\xE8ve ${user.name} (${eleveRecord.codeEleveUnique})`,
         ae._id
       );
       await inMemoryStore.syncLogToSanity(log);
       return res.json({
         token,
+        sessionReplacedPrevious: hadPreviousSession,
         user: {
           id: user._id,
           name: user.name,
@@ -8800,7 +8918,8 @@ apiRouter.post("/auth/login", async (req, res) => {
           autoEcoleId: ae._id,
           autoEcoleName: ae.name,
           codeEleveUnique: eleveRecord.codeEleveUnique,
-          eleveId: eleveRecord._id
+          eleveId: eleveRecord._id,
+          lastSessionState
         },
         autoEcole: ae,
         eleve: eleveRecord
@@ -8860,7 +8979,8 @@ apiRouter.get("/auth/me", authMiddleware, async (req, res) => {
         autoEcoleId: ae?._id,
         autoEcoleName: ae?.name,
         codeEleveUnique: eleve?.codeEleveUnique,
-        eleveId: eleve?._id
+        eleveId: eleve?._id,
+        lastSessionState: user.lastSessionState || null
       },
       autoEcole: ae,
       eleve
@@ -8868,6 +8988,42 @@ apiRouter.get("/auth/me", authMiddleware, async (req, res) => {
   } catch (err) {
     console.error("Erreur auth/me:", err);
     res.status(500).json({ error: err?.message || "Erreur interne de session" });
+  }
+});
+apiRouter.post("/auth/logout", async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith("Bearer ")) {
+      const token = authHeader.split(" ")[1];
+      const decoded = verifyJwtToken(token);
+      if (decoded?.userId && decoded?.sessionId) {
+        await inMemoryStore.ensureSynced();
+        const user = inMemoryStore.getUserById(decoded.userId);
+        if (user && user.activeSessionId === decoded.sessionId) {
+          user.activeSessionId = void 0;
+          user.activeSessionStartedAt = void 0;
+          user.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+          await inMemoryStore.syncUserSessionToSanity(user);
+        }
+      }
+    }
+    res.json({ success: true });
+  } catch (err) {
+    res.json({ success: true });
+  }
+});
+apiRouter.post("/auth/session-state", authMiddleware, async (req, res) => {
+  try {
+    const { tab, moduleId, leconId, leconIndex } = req.body || {};
+    const patch = {};
+    if (typeof tab === "string") patch.tab = tab;
+    if (typeof moduleId === "string") patch.moduleId = moduleId;
+    if (typeof leconId === "string") patch.leconId = leconId;
+    if (typeof leconIndex === "number") patch.leconIndex = leconIndex;
+    const updated = await updateUserLastSessionState(req.user.userId, patch, true);
+    res.json({ success: true, lastSessionState: updated });
+  } catch (err) {
+    res.status(500).json({ error: err?.message || "Erreur sauvegarde \xE9tat de session" });
   }
 });
 apiRouter.get("/auto-ecoles", authMiddleware, async (req, res) => {
@@ -9826,6 +9982,11 @@ apiRouter.post("/progression/watch-time", authMiddleware, requireRoles("ELEVE" /
     prog.videoWatchTimeSeconds = Math.max(prog.videoWatchTimeSeconds, newWatchTime);
     prog.lastActivityAt = (/* @__PURE__ */ new Date()).toISOString();
     await inMemoryStore.syncProgressionToSanity(prog);
+    await updateUserLastSessionState(req.user.userId, {
+      tab: "modules",
+      moduleId: mod._id,
+      leconId: targetLecId
+    });
     res.json({
       progression: prog,
       leconProgression: prog.leconProgressions[targetLecId],
@@ -9892,6 +10053,11 @@ apiRouter.post("/progression/submit-lesson-quiz", authMiddleware, requireRoles("
     };
     prog.lastActivityAt = (/* @__PURE__ */ new Date()).toISOString();
     await inMemoryStore.syncProgressionToSanity(prog);
+    await updateUserLastSessionState(req.user.userId, {
+      tab: "modules",
+      moduleId: mod._id,
+      leconId
+    });
     res.json({
       scorePercentage,
       correctCount,
@@ -9974,6 +10140,10 @@ apiRouter.post("/progression/submit-quiz", authMiddleware, requireRoles("ELEVE" 
     );
     await inMemoryStore.syncLogToSanity(log);
     await inMemoryStore.syncProgressionToSanity(prog);
+    await updateUserLastSessionState(req.user.userId, {
+      tab: "modules",
+      moduleId: mod._id
+    });
     if (userObj) {
       await inMemoryStore.syncEleveToSanity(eleve, userObj);
     }

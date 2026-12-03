@@ -94,6 +94,7 @@ export const translations = {
     loginConnecting: 'Connexion en cours...',
     loginSubmit: 'Se connecter à mon espace',
     loginSuspendedTitle: '⛔ ACCÈS COMPTE SUSPENDU',
+    loginSessionRevokedTitle: '⚠️ SESSION DÉCONNECTÉE',
 
     // Header Navbar & Settings
     accountSettings: 'Paramètres du Compte',
@@ -693,6 +694,7 @@ export const translations = {
     loginConnecting: 'Logging in...',
     loginSubmit: 'Sign In to Workspace',
     loginSuspendedTitle: '⛔ ACCOUNT ACCESS SUSPENDED',
+    loginSessionRevokedTitle: '⚠️ SESSION DISCONNECTED',
 
     // Header Navbar & Settings
     accountSettings: 'Account Settings',

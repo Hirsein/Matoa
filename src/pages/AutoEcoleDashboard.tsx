@@ -58,12 +58,24 @@ import {
   Info,
 } from 'lucide-react';
 
+const AUTO_ECOLE_TABS = ['overview', 'branding', 'eleves', 'progression', 'certificats', 'logs'] as const;
+type AutoEcoleTab = (typeof AUTO_ECOLE_TABS)[number];
+
 export const AutoEcoleDashboard: React.FC = () => {
-  const { token, autoEcole, updateAutoEcoleBranding } = useAuth();
+  const { token, user, autoEcole, updateAutoEcoleBranding, syncSessionState } = useAuth();
   const { t, language } = useLanguage();
   const { theme } = useTheme();
   const isDark = theme === 'dark';
-  const [activeTab, setActiveTab] = useState<'overview' | 'branding' | 'eleves' | 'progression' | 'certificats' | 'logs'>('overview');
+  const initialTab: AutoEcoleTab =
+    user?.lastSessionState?.tab && (AUTO_ECOLE_TABS as readonly string[]).includes(user.lastSessionState.tab)
+      ? (user.lastSessionState.tab as AutoEcoleTab)
+      : 'overview';
+  const [activeTab, setActiveTabState] = useState<AutoEcoleTab>(initialTab);
+
+  const setActiveTab = (tab: AutoEcoleTab) => {
+    setActiveTabState(tab);
+    syncSessionState({ tab });
+  };
 
   // Curriculum Management State
   const [modules, setModules] = useState<ModuleFormation[]>([]);

@@ -8,6 +8,14 @@ export enum UserRole {
   ELEVE = 'ELEVE',
 }
 
+export interface UserSessionState {
+  tab?: string;
+  moduleId?: string;
+  leconId?: string;
+  leconIndex?: number;
+  updatedAt?: string;
+}
+
 export interface User {
   _id: string;
   _type: 'user';
@@ -21,6 +29,9 @@ export interface User {
     _ref: string;
   } | AutoEcole; // Reference or expanded object
   isActive: boolean;
+  activeSessionId?: string;
+  activeSessionStartedAt?: string;
+  lastSessionState?: UserSessionState;
   createdAt: string;
   updatedAt: string;
 }
@@ -264,6 +275,7 @@ export interface AuthSession {
     autoEcoleId?: string;
     autoEcoleName?: string;
     codeEleveUnique?: string;
+    lastSessionState?: UserSessionState | null;
   };
   autoEcole?: AutoEcole;
   token: string;

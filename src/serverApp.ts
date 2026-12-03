@@ -4,6 +4,7 @@ import {
   authMiddleware,
   requireRoles,
   signJwtToken,
+  verifyJwtToken,
   AuthenticatedRequest,
 } from './server/auth';
 import {
@@ -13,6 +14,7 @@ import {
   AutoEcole,
   Eleve,
   User,
+  UserSessionState,
   ProgrammePermis,
   ModuleFormation,
   Quiz,
@@ -23,6 +25,49 @@ function getRefId(item: any): string | undefined {
   if (!item) return undefined;
   if (typeof item === 'string') return item;
   return item._ref || item._id;
+}
+
+async function startExclusiveUserSession(user: User): Promise<{
+  sessionId: string;
+  hadPreviousSession: boolean;
+  lastSessionState: UserSessionState | null;
+}> {
+  const hadPreviousSession = Boolean(user.activeSessionId);
+  const sessionId = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const now = new Date().toISOString();
+  user.activeSessionId = sessionId;
+  user.activeSessionStartedAt = now;
+  user.updatedAt = now;
+  await inMemoryStore.syncUserSessionToSanity(user);
+  return {
+    sessionId,
+    hadPreviousSession,
+    lastSessionState: user.lastSessionState || null,
+  };
+}
+
+async function updateUserLastSessionState(
+  userId: string,
+  statePatch: Partial<UserSessionState>,
+  awaitSync = false
+): Promise<UserSessionState | null> {
+  const user = inMemoryStore.getUserById(userId);
+  if (!user) return null;
+
+  const nextState: UserSessionState = {
+    ...(user.lastSessionState || {}),
+    ...statePatch,
+    updatedAt: new Date().toISOString(),
+  };
+  user.lastSessionState = nextState;
+  user.updatedAt = nextState.updatedAt!;
+
+  if (awaitSync) {
+    await inMemoryStore.syncUserSessionToSanity(user);
+  } else {
+    inMemoryStore.syncUserSessionToSanity(user).catch(() => {});
+  }
+  return nextState;
 }
 
 const app = express();
@@ -113,11 +158,14 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
         return res.status(401).json({ error: 'Identifiants Super Admin incorrects.' });
       }
 
+      const { sessionId, hadPreviousSession, lastSessionState } = await startExclusiveUserSession(user);
+
       const token = signJwtToken({
         userId: user._id,
         email: user.email,
         name: user.name,
         role: UserRole.SUPER_ADMIN,
+        sessionId,
       });
 
       const log = inMemoryStore.addLog(user, ActionType.CONNEXION_UTILISATEUR, 'Connexion Super Admin Matoa');
@@ -125,11 +173,13 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
 
       return res.json({
         token,
+        sessionReplacedPrevious: hadPreviousSession,
         user: {
           id: user._id,
           name: user.name,
           email: user.email,
           role: UserRole.SUPER_ADMIN,
+          lastSessionState,
         },
       });
     }
@@ -152,19 +202,30 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
         });
       }
 
+      const { sessionId, hadPreviousSession, lastSessionState } = await startExclusiveUserSession(user);
+
       const token = signJwtToken({
         userId: user._id,
         email: user.email,
         name: user.name,
         role: UserRole.AUTO_ECOLE_ADMIN,
         autoEcoleId: ae._id,
+        sessionId,
       });
 
-      const log = inMemoryStore.addLog(user, ActionType.CONNEXION_UTILISATEUR, `Connexion Admin Auto-École : ${ae.name}`, ae._id);
+      const log = inMemoryStore.addLog(
+        user,
+        ActionType.CONNEXION_UTILISATEUR,
+        hadPreviousSession
+          ? `Connexion Admin Auto-École : ${ae.name} (session précédente déconnectée)`
+          : `Connexion Admin Auto-École : ${ae.name}`,
+        ae._id
+      );
       await inMemoryStore.syncLogToSanity(log);
 
       return res.json({
         token,
+        sessionReplacedPrevious: hadPreviousSession,
         user: {
           id: user._id,
           name: user.name,
@@ -172,6 +233,7 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
           role: UserRole.AUTO_ECOLE_ADMIN,
           autoEcoleId: ae._id,
           autoEcoleName: ae.name,
+          lastSessionState,
         },
         autoEcole: ae,
       });
@@ -240,6 +302,8 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
         });
       }
 
+      const { sessionId, hadPreviousSession, lastSessionState } = await startExclusiveUserSession(user);
+
       const token = signJwtToken({
         userId: user._id,
         email: user.email,
@@ -247,18 +311,22 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
         role: UserRole.ELEVE,
         autoEcoleId: ae._id,
         codeEleveUnique: eleveRecord.codeEleveUnique,
+        sessionId,
       });
 
       const log = inMemoryStore.addLog(
         user,
         ActionType.CONNEXION_UTILISATEUR,
-        `Connexion de l'élève ${user.name} (${eleveRecord.codeEleveUnique})`,
+        hadPreviousSession
+          ? `Connexion de l'élève ${user.name} (${eleveRecord.codeEleveUnique}) (session précédente déconnectée)`
+          : `Connexion de l'élève ${user.name} (${eleveRecord.codeEleveUnique})`,
         ae._id
       );
       await inMemoryStore.syncLogToSanity(log);
 
       return res.json({
         token,
+        sessionReplacedPrevious: hadPreviousSession,
         user: {
           id: user._id,
           name: user.name,
@@ -268,6 +336,7 @@ apiRouter.post('/auth/login', async (req: Request, res: Response) => {
           autoEcoleName: ae.name,
           codeEleveUnique: eleveRecord.codeEleveUnique,
           eleveId: eleveRecord._id,
+          lastSessionState,
         },
         autoEcole: ae,
         eleve: eleveRecord,
@@ -342,6 +411,7 @@ apiRouter.get('/auth/me', authMiddleware, async (req: AuthenticatedRequest, res:
         autoEcoleName: ae?.name,
         codeEleveUnique: eleve?.codeEleveUnique,
         eleveId: eleve?._id,
+        lastSessionState: user.lastSessionState || null,
       },
       autoEcole: ae,
       eleve,
@@ -349,6 +419,47 @@ apiRouter.get('/auth/me', authMiddleware, async (req: AuthenticatedRequest, res:
   } catch (err: any) {
     console.error('Erreur auth/me:', err);
     res.status(500).json({ error: err?.message || 'Erreur interne de session' });
+  }
+});
+
+// 2b. AUTH - Logout (only clears activeSessionId if caller matches the active session)
+apiRouter.post('/auth/logout', async (req: Request, res: Response) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.split(' ')[1];
+      const decoded = verifyJwtToken(token);
+      if (decoded?.userId && decoded?.sessionId) {
+        await inMemoryStore.ensureSynced();
+        const user = inMemoryStore.getUserById(decoded.userId);
+        if (user && user.activeSessionId === decoded.sessionId) {
+          user.activeSessionId = undefined;
+          user.activeSessionStartedAt = undefined;
+          user.updatedAt = new Date().toISOString();
+          await inMemoryStore.syncUserSessionToSanity(user);
+        }
+      }
+    }
+    res.json({ success: true });
+  } catch (err: any) {
+    res.json({ success: true });
+  }
+});
+
+// 2c. AUTH - Persist active navigation/level state for seamless resume on next login
+apiRouter.post('/auth/session-state', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { tab, moduleId, leconId, leconIndex } = req.body || {};
+    const patch: Partial<UserSessionState> = {};
+    if (typeof tab === 'string') patch.tab = tab;
+    if (typeof moduleId === 'string') patch.moduleId = moduleId;
+    if (typeof leconId === 'string') patch.leconId = leconId;
+    if (typeof leconIndex === 'number') patch.leconIndex = leconIndex;
+
+    const updated = await updateUserLastSessionState(req.user!.userId, patch, true);
+    res.json({ success: true, lastSessionState: updated });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Erreur sauvegarde état de session' });
   }
 });
 
@@ -1512,6 +1623,11 @@ apiRouter.post('/progression/watch-time', authMiddleware, requireRoles(UserRole.
     prog.lastActivityAt = new Date().toISOString();
 
     await inMemoryStore.syncProgressionToSanity(prog);
+    await updateUserLastSessionState(req.user!.userId, {
+      tab: 'modules',
+      moduleId: mod._id,
+      leconId: targetLecId,
+    });
 
     res.json({
       progression: prog,
@@ -1593,6 +1709,11 @@ apiRouter.post('/progression/submit-lesson-quiz', authMiddleware, requireRoles(U
     prog.lastActivityAt = new Date().toISOString();
 
     await inMemoryStore.syncProgressionToSanity(prog);
+    await updateUserLastSessionState(req.user!.userId, {
+      tab: 'modules',
+      moduleId: mod._id,
+      leconId,
+    });
 
     res.json({
       scorePercentage,
@@ -1691,6 +1812,10 @@ apiRouter.post('/progression/submit-quiz', authMiddleware, requireRoles(UserRole
     await inMemoryStore.syncLogToSanity(log);
 
     await inMemoryStore.syncProgressionToSanity(prog);
+    await updateUserLastSessionState(req.user!.userId, {
+      tab: 'modules',
+      moduleId: mod._id,
+    });
     if (userObj) {
       await inMemoryStore.syncEleveToSanity(eleve, userObj);
     }

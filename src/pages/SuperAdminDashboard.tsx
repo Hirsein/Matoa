@@ -57,12 +57,24 @@ import {
   RefreshCw,
 } from 'lucide-react';
 
+const SUPER_ADMIN_TABS = ['overview', 'schools', 'programmes', 'modules', 'logs'] as const;
+type SuperAdminTab = (typeof SUPER_ADMIN_TABS)[number];
+
 export const SuperAdminDashboard: React.FC = () => {
-  const { token } = useAuth();
+  const { token, user, syncSessionState } = useAuth();
   const { t } = useLanguage();
   const { theme } = useTheme();
   const isDark = theme === 'dark';
-  const [activeTab, setActiveTab] = useState<'overview' | 'schools' | 'programmes' | 'modules' | 'logs'>('overview');
+  const initialTab: SuperAdminTab =
+    user?.lastSessionState?.tab && (SUPER_ADMIN_TABS as readonly string[]).includes(user.lastSessionState.tab)
+      ? (user.lastSessionState.tab as SuperAdminTab)
+      : 'overview';
+  const [activeTab, setActiveTabState] = useState<SuperAdminTab>(initialTab);
+
+  const setActiveTab = (tab: SuperAdminTab) => {
+    setActiveTabState(tab);
+    syncSessionState({ tab });
+  };
 
   // Programmes de Permis
   const [programmes, setProgrammes] = useState<any[]>([]);

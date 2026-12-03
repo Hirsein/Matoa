@@ -53,6 +53,31 @@ export default {
       initialValue: true,
     },
     {
+      name: 'activeSessionId',
+      title: 'ID de Session Active',
+      type: 'string',
+      hidden: true,
+    },
+    {
+      name: 'activeSessionStartedAt',
+      title: 'Début de Session Active',
+      type: 'datetime',
+      hidden: true,
+    },
+    {
+      name: 'lastSessionState',
+      title: 'Dernier État de Navigation',
+      type: 'object',
+      hidden: true,
+      fields: [
+        { name: 'tab', title: 'Onglet actif', type: 'string' },
+        { name: 'moduleId', title: 'Module actif', type: 'string' },
+        { name: 'leconId', title: 'Leçon active', type: 'string' },
+        { name: 'leconIndex', title: 'Index leçon', type: 'number' },
+        { name: 'updatedAt', title: 'Mise à jour', type: 'datetime' },
+      ],
+    },
+    {
       name: 'createdAt',
       title: 'Date de Création',
       type: 'datetime',
