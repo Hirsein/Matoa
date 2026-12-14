@@ -27,6 +27,36 @@ function getRefId(item: any): string | undefined {
   return item._ref || item._id;
 }
 
+function generateUniqueStudentCode(ae: AutoEcole): string {
+  const codeParts = (ae.codeAutoEcoleUnique || '').split('-');
+  const aeNumberMatch = ae.codeAutoEcoleUnique?.match(/(\d+)$/);
+  const aeIndex = (codeParts[2] || aeNumberMatch?.[1] || '001').trim();
+  const prefix = `AE${aeIndex}-ELV`;
+
+  const existingCodes = new Set(
+    inMemoryStore.eleves.map((e) => (e.codeEleveUnique || '').trim().toUpperCase())
+  );
+
+  let maxNum = 0;
+  for (const e of inMemoryStore.eleves) {
+    if (getRefId(e.autoEcole) === ae._id && e.codeEleveUnique) {
+      const m = e.codeEleveUnique.match(/ELV(\d+)$/i);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (!Number.isNaN(n) && n > maxNum) maxNum = n;
+      }
+    }
+  }
+
+  let nextNum = maxNum + 1;
+  let candidate = `${prefix}${String(nextNum).padStart(3, '0')}`;
+  while (existingCodes.has(candidate.toUpperCase())) {
+    nextNum += 1;
+    candidate = `${prefix}${String(nextNum).padStart(3, '0')}`;
+  }
+  return candidate;
+}
+
 async function startExclusiveUserSession(user: User): Promise<{
   sessionId: string;
   hadPreviousSession: boolean;
@@ -702,31 +732,34 @@ apiRouter.put('/users/profile', authMiddleware, async (req: AuthenticatedRequest
 // 4. ÉLÈVES
 apiRouter.get('/eleves', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    await inMemoryStore.ensureSynced();
+    await inMemoryStore.ensureSynced(req.query.fresh === '1');
 
     let list = [...inMemoryStore.eleves];
 
     if (req.user?.role === UserRole.AUTO_ECOLE_ADMIN || req.user?.role === UserRole.ELEVE) {
+      const userRecord = inMemoryStore.getUserById(req.user.userId);
+      const aeId = req.user.autoEcoleId || getRefId(userRecord?.autoEcole);
       list = list.filter((e) => {
         const aeRef = getRefId(e.autoEcole);
-        return aeRef === req.user?.autoEcoleId;
+        return aeRef === aeId;
       });
     }
 
-    const enriched = list.map((el) => {
-      const user = inMemoryStore.getUserById(el.user);
-      const ae = inMemoryStore.getAutoEcoleById(el.autoEcole);
+    const todayStr = new Date().toISOString().split('T')[0];
+    const enriched = list
+      .map((el) => {
+        const user = inMemoryStore.getUserById(el.user);
+        const ae = inMemoryStore.getAutoEcoleById(el.autoEcole);
+        const isExpired = el.dateFinFormation ? el.dateFinFormation < todayStr : false;
 
-      const todayStr = new Date().toISOString().split('T')[0];
-      const isExpired = el.dateFinFormation ? el.dateFinFormation < todayStr : false;
-
-      return {
-        ...el,
-        userDetail: user ? { name: user.name, email: user.email, phone: user.phone } : null,
-        autoEcoleDetail: ae ? { name: ae.name, code: ae.codeAutoEcoleUnique } : null,
-        isExpired,
-      };
-    });
+        return {
+          ...el,
+          userDetail: user ? { name: user.name, email: user.email, phone: user.phone } : null,
+          autoEcoleDetail: ae ? { name: ae.name, code: ae.codeAutoEcoleUnique } : null,
+          isExpired,
+        };
+      })
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
 
     res.json(enriched);
   } catch (err: any) {
@@ -736,12 +769,33 @@ apiRouter.get('/eleves', authMiddleware, async (req: AuthenticatedRequest, res: 
 
 apiRouter.post('/eleves', authMiddleware, requireRoles(UserRole.SUPER_ADMIN, UserRole.AUTO_ECOLE_ADMIN), async (req: AuthenticatedRequest, res: Response) => {
   try {
+    await inMemoryStore.ensureSynced(true);
+
     const { name, email, phone, password, dateDebutFormation, dateFinFormation, autoEcoleId, typePermis, programmePermisId } = req.body || {};
 
-    const targetAeId = req.user?.role === UserRole.SUPER_ADMIN ? autoEcoleId : req.user?.autoEcoleId;
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const cleanPhone = typeof phone === 'string' ? phone.trim() : '';
+    const cleanPassword = typeof password === 'string' ? password.trim() : '';
+    const cleanStart = typeof dateDebutFormation === 'string' ? dateDebutFormation.trim() : '';
+    const cleanEnd = typeof dateFinFormation === 'string' ? dateFinFormation.trim() : '';
 
-    if (!name || !email || !password || !dateDebutFormation || !dateFinFormation || !targetAeId) {
+    const adminUserRecord = inMemoryStore.getUserById(req.user!.userId);
+    const targetAeId =
+      req.user?.role === UserRole.SUPER_ADMIN
+        ? autoEcoleId
+        : req.user?.autoEcoleId || getRefId(adminUserRecord?.autoEcole);
+
+    if (!cleanName || !cleanEmail || !cleanPassword || !cleanStart || !cleanEnd || !targetAeId) {
       return res.status(400).json({ error: 'Tous les champs requis doivent être renseignés.' });
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Adresse email élève invalide.' });
+    }
+
+    if (cleanStart > cleanEnd) {
+      return res.status(400).json({ error: 'La date de fin de formation doit être postérieure ou égale à la date de début.' });
     }
 
     const ae = inMemoryStore.getAutoEcoleById(targetAeId);
@@ -758,35 +812,30 @@ apiRouter.post('/eleves', authMiddleware, requireRoles(UserRole.SUPER_ADMIN, Use
       }
     }
 
-    const existingUser = inMemoryStore.users.find((u) => u.email.toLowerCase() === email.toLowerCase());
+    const existingUser = inMemoryStore.users.find(
+      (u) => (u.email || '').trim().toLowerCase() === cleanEmail
+    );
     if (existingUser) {
       return res.status(400).json({ error: 'Un utilisateur avec cette adresse email existe déjà.' });
     }
 
-    const aeIndex = ae.codeAutoEcoleUnique.split('-')[2] || '001';
-    const totalStudentsInAe = inMemoryStore.eleves.filter((e) => {
-      const aeRef = getRefId(e.autoEcole);
-      return aeRef === ae._id;
-    }).length + 1;
-
-    const codeEleveUnique = `AE${aeIndex}-ELV${String(totalStudentsInAe).padStart(3, '0')}`;
+    const codeEleveUnique = generateUniqueStudentCode(ae);
+    const nowIso = new Date().toISOString();
 
     const userId = `user-eleve-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
     const newUser: User = {
       _id: userId,
       _type: 'user',
-      name,
-      email,
-      phone: phone || '',
+      name: cleanName,
+      email: cleanEmail,
+      phone: cleanPhone,
       role: UserRole.ELEVE,
       autoEcole: { _type: 'reference', _ref: ae._id },
-      passwordHash: password,
+      passwordHash: cleanPassword,
       isActive: true,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
-
-    inMemoryStore.users.push(newUser);
 
     const eleveId = `eleve-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
     const newEleve: Eleve = {
@@ -797,22 +846,32 @@ apiRouter.post('/eleves', authMiddleware, requireRoles(UserRole.SUPER_ADMIN, Use
       codeEleveUnique,
       typePermis: selectedTypePermis,
       programmePermis: selectedProgId ? { _type: 'reference', _ref: selectedProgId } : undefined,
-      dateDebutFormation,
-      dateFinFormation,
+      dateDebutFormation: cleanStart,
+      dateFinFormation: cleanEnd,
       formationActive: true,
       progressionGlobal: 0,
       isBlocked: false,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
 
+    inMemoryStore.users.push(newUser);
     inMemoryStore.eleves.push(newEleve);
-    await inMemoryStore.syncEleveToSanity(newEleve, newUser);
+
+    try {
+      await inMemoryStore.syncEleveToSanity(newEleve, newUser, true);
+    } catch (syncErr: any) {
+      inMemoryStore.users = inMemoryStore.users.filter((u) => u._id !== userId);
+      inMemoryStore.eleves = inMemoryStore.eleves.filter((e) => e._id !== eleveId);
+      return res.status(500).json({
+        error: `Impossible d'enregistrer l'élève dans la base de données (${syncErr?.message || 'erreur Sanity'}). Veuillez réessayer.`,
+      });
+    }
 
     const log1 = inMemoryStore.addLog(
       req.user!.userId,
       ActionType.CREATION_ELEVE,
-      `Création de l'élève ${name} (${codeEleveUnique}) - Permis ${selectedTypePermis} du ${dateDebutFormation} au ${dateFinFormation}`,
+      `Création de l'élève ${cleanName} (${codeEleveUnique}) - Permis ${selectedTypePermis} du ${cleanStart} au ${cleanEnd}`,
       ae._id
     );
     await inMemoryStore.syncLogToSanity(log1);
@@ -820,14 +879,27 @@ apiRouter.post('/eleves', authMiddleware, requireRoles(UserRole.SUPER_ADMIN, Use
     const log2 = inMemoryStore.addLog(
       req.user!.userId,
       ActionType.CHOIX_TYPE_PERMIS_POUR_ELEVE,
-      `Attribution du Permis ${selectedTypePermis} pour l'élève ${name} (${codeEleveUnique})`,
+      `Attribution du Permis ${selectedTypePermis} pour l'élève ${cleanName} (${codeEleveUnique})`,
       ae._id
     );
     await inMemoryStore.syncLogToSanity(log2);
 
+    const todayStr = new Date().toISOString().split('T')[0];
+
     res.status(201).json({
-      eleve: newEleve,
-      user: newUser,
+      eleve: {
+        ...newEleve,
+        userDetail: { name: newUser.name, email: newUser.email, phone: newUser.phone },
+        autoEcoleDetail: { name: ae.name, code: ae.codeAutoEcoleUnique },
+        isExpired: newEleve.dateFinFormation < todayStr,
+      },
+      user: {
+        _id: newUser._id,
+        name: newUser.name,
+        email: newUser.email,
+        phone: newUser.phone,
+        role: newUser.role,
+      },
       codeEleveUnique,
     });
   } catch (err: any) {
@@ -837,8 +909,14 @@ apiRouter.post('/eleves', authMiddleware, requireRoles(UserRole.SUPER_ADMIN, Use
 
 apiRouter.post('/eleves/bulk-import', authMiddleware, requireRoles(UserRole.SUPER_ADMIN, UserRole.AUTO_ECOLE_ADMIN), async (req: AuthenticatedRequest, res: Response) => {
   try {
+    await inMemoryStore.ensureSynced(true);
+
     const { csvText, studentsList, autoEcoleId } = req.body || {};
-    const targetAeId = req.user?.role === UserRole.SUPER_ADMIN ? autoEcoleId : req.user?.autoEcoleId;
+    const adminUserRecord = inMemoryStore.getUserById(req.user!.userId);
+    const targetAeId =
+      req.user?.role === UserRole.SUPER_ADMIN
+        ? autoEcoleId
+        : req.user?.autoEcoleId || getRefId(adminUserRecord?.autoEcole);
 
     const ae = inMemoryStore.getAutoEcoleById(targetAeId);
     if (!ae) {
@@ -900,19 +978,14 @@ apiRouter.post('/eleves/bulk-import', authMiddleware, requireRoles(UserRole.SUPE
         continue;
       }
 
-      const existingUser = inMemoryStore.users.find((u) => u.email.toLowerCase() === email);
+      const existingUser = inMemoryStore.users.find((u) => (u.email || '').trim().toLowerCase() === email);
       if (existingUser) {
         errors.push(`Ligne ${index + 1} (${email}): Un utilisateur avec cet email existe déjà.`);
         continue;
       }
 
-      const aeIndex = ae.codeAutoEcoleUnique.split('-')[2] || '001';
-      const totalStudentsInAe = inMemoryStore.eleves.filter((e) => {
-        const aeRef = getRefId(e.autoEcole);
-        return aeRef === ae._id;
-      }).length + 1;
-
-      const codeEleveUnique = `AE${aeIndex}-ELV${String(totalStudentsInAe).padStart(3, '0')}`;
+      const codeEleveUnique = generateUniqueStudentCode(ae);
+      const nowIso = new Date().toISOString();
 
       const userId = `user-eleve-csv-${Date.now()}-${index}-${Math.floor(Math.random() * 1000)}`;
       const newUser: User = {
@@ -925,8 +998,8 @@ apiRouter.post('/eleves/bulk-import', authMiddleware, requireRoles(UserRole.SUPE
         autoEcole: { _type: 'reference', _ref: ae._id },
         passwordHash: password,
         isActive: true,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
 
       const eleveId = `eleve-csv-${Date.now()}-${index}-${Math.floor(Math.random() * 1000)}`;
@@ -936,18 +1009,27 @@ apiRouter.post('/eleves/bulk-import', authMiddleware, requireRoles(UserRole.SUPE
         user: { _type: 'reference', _ref: userId },
         autoEcole: { _type: 'reference', _ref: ae._id },
         codeEleveUnique,
+        typePermis: 'B',
         dateDebutFormation,
         dateFinFormation,
         formationActive: true,
         progressionGlobal: 0,
         isBlocked: false,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
 
       inMemoryStore.users.push(newUser);
       inMemoryStore.eleves.push(newEleve);
-      await inMemoryStore.syncEleveToSanity(newEleve, newUser);
+
+      try {
+        await inMemoryStore.syncEleveToSanity(newEleve, newUser, true);
+      } catch (syncErr: any) {
+        inMemoryStore.users = inMemoryStore.users.filter((u) => u._id !== userId);
+        inMemoryStore.eleves = inMemoryStore.eleves.filter((e) => e._id !== eleveId);
+        errors.push(`Ligne ${index + 1} (${email}): Échec de sauvegarde (${syncErr?.message || 'Sanity'}).`);
+        continue;
+      }
 
       importedStudents.push({
         _id: eleveId,
@@ -1031,7 +1113,7 @@ apiRouter.put('/eleves/:id', authMiddleware, requireRoles(UserRole.SUPER_ADMIN, 
 
     eleve.updatedAt = new Date().toISOString();
 
-    if (user) await inMemoryStore.syncEleveToSanity(eleve, user);
+    if (user) await inMemoryStore.syncEleveToSanity(eleve, user, true);
 
     const log = inMemoryStore.addLog(
       req.user!.userId,
@@ -2017,7 +2099,7 @@ apiRouter.post('/certificats/download', authMiddleware, async (req: Authenticate
 // 8. LOGS D'ACTIVITÉ
 apiRouter.get('/logs', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    await inMemoryStore.ensureSynced();
+    await inMemoryStore.ensureSynced(req.query.fresh === '1');
 
     let logs = [...inMemoryStore.logs];
 
@@ -2042,7 +2124,7 @@ apiRouter.get('/logs', authMiddleware, async (req: AuthenticatedRequest, res: Re
 // 9. OVERVIEW STATS
 apiRouter.get('/stats', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    await inMemoryStore.ensureSynced();
+    await inMemoryStore.ensureSynced(req.query.fresh === '1');
 
     const todayStr = new Date().toISOString().split('T')[0];
 

@@ -5,6 +5,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { useTheme } from '../context/ThemeContext';
 import { exportStudentsToCSV, exportCoursesToCSV, exportDashboardStatsToPDF, exportLogsToCSV, exportLogsToJSON } from '../lib/exportService';
 import { generateCertificatePDF } from '../lib/certificatePdfService';
+import { parseJsonResponse } from '../lib/api';
 import {
   ResponsiveContainer,
   BarChart,
@@ -56,6 +57,7 @@ import {
   Layers,
   Lock,
   Info,
+  Loader2,
 } from 'lucide-react';
 
 const AUTO_ECOLE_TABS = ['overview', 'branding', 'eleves', 'progression', 'certificats', 'logs'] as const;
@@ -127,6 +129,8 @@ export const AutoEcoleDashboard: React.FC = () => {
 
   // New Student modal
   const [showEleveModal, setShowEleveModal] = useState(false);
+  const [isCreatingStudent, setIsCreatingStudent] = useState(false);
+  const [createStudentError, setCreateStudentError] = useState<string | null>(null);
   const [newStudentName, setNewStudentName] = useState('');
   const [newStudentEmail, setNewStudentEmail] = useState('');
   const [newStudentPhone, setNewStudentPhone] = useState('');
@@ -297,18 +301,18 @@ export const AutoEcoleDashboard: React.FC = () => {
     }
   }, [autoEcole]);
 
-  const fetchStats = async () => {
+  const fetchStats = async (fresh = false) => {
     try {
-      const res = await fetch('/api/stats', { headers: { Authorization: `Bearer ${token}` } });
+      const res = await fetch(`/api/stats${fresh ? '?fresh=1' : ''}`, { headers: { Authorization: `Bearer ${token}` } });
       if (res.ok) setStats(await res.json());
     } catch (e) {
       console.error(e);
     }
   };
 
-  const fetchEleves = async () => {
+  const fetchEleves = async (fresh = false) => {
     try {
-      const res = await fetch('/api/eleves', { headers: { Authorization: `Bearer ${token}` } });
+      const res = await fetch(`/api/eleves${fresh ? '?fresh=1' : ''}`, { headers: { Authorization: `Bearer ${token}` } });
       if (res.ok) setEleves(await res.json());
     } catch (e) {
       console.error(e);
@@ -351,9 +355,9 @@ export const AutoEcoleDashboard: React.FC = () => {
     setFeedback({ type: 'success', text: `${filtered.length} élève(s) exporté(s) en CSV.` });
   };
 
-  const fetchLogs = async () => {
+  const fetchLogs = async (fresh = false) => {
     try {
-      const res = await fetch('/api/logs', { headers: { Authorization: `Bearer ${token}` } });
+      const res = await fetch(`/api/logs${fresh ? '?fresh=1' : ''}`, { headers: { Authorization: `Bearer ${token}` } });
       if (res.ok) setLogs(await res.json());
     } catch (e) {
       console.error(e);
@@ -685,13 +689,12 @@ export const AutoEcoleDashboard: React.FC = () => {
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Erreur lors de l\'importation CSV.');
+      const data = await parseJsonResponse(res);
 
       setCsvImportResult(data);
-      fetchEleves();
-      fetchStats();
-      fetchLogs();
+      fetchEleves(true);
+      fetchStats(true);
+      fetchLogs(true);
     } catch (err: any) {
       setCsvImportResult({ success: false, errors: [err.message] });
     } finally {
@@ -702,7 +705,27 @@ export const AutoEcoleDashboard: React.FC = () => {
   // Create Student
   const handleCreateStudent = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isCreatingStudent) return;
+
     setFeedback(null);
+    setCreateStudentError(null);
+
+    const trimmedName = newStudentName.trim();
+    const trimmedEmail = newStudentEmail.trim();
+    const trimmedPhone = newStudentPhone.trim();
+    const trimmedPassword = newStudentPassword.trim();
+
+    if (!trimmedName || !trimmedEmail || !trimmedPassword || !newStudentStartDate || !newStudentEndDate) {
+      setCreateStudentError('Veuillez renseigner tous les champs obligatoires.');
+      return;
+    }
+
+    if (newStudentStartDate > newStudentEndDate) {
+      setCreateStudentError('La date de fin de formation doit être postérieure ou égale à la date de début.');
+      return;
+    }
+
+    setIsCreatingStudent(true);
 
     try {
       const res = await fetch('/api/eleves', {
@@ -712,10 +735,10 @@ export const AutoEcoleDashboard: React.FC = () => {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          name: newStudentName,
-          email: newStudentEmail,
-          phone: newStudentPhone,
-          password: newStudentPassword,
+          name: trimmedName,
+          email: trimmedEmail,
+          phone: trimmedPhone,
+          password: trimmedPassword,
           dateDebutFormation: newStudentStartDate,
           dateFinFormation: newStudentEndDate,
           typePermis: newStudentTypePermis,
@@ -723,22 +746,30 @@ export const AutoEcoleDashboard: React.FC = () => {
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Erreur lors de l\'inscription de l\'élève.');
+      const data = await parseJsonResponse(res);
+
+      if (data.eleve) {
+        setEleves((prev) => [data.eleve, ...prev.filter((item) => item._id !== data.eleve._id)]);
+      }
 
       setFeedback({
         type: 'success',
-        text: `Élève ${newStudentName} inscrit (Permis ${newStudentTypePermis}) avec le code unique ${data.codeEleveUnique} !`,
+        text: `Élève ${trimmedName} inscrit (Permis ${newStudentTypePermis}) avec le code unique ${data.codeEleveUnique} !`,
       });
       setShowEleveModal(false);
+      setCreateStudentError(null);
       setNewStudentName('');
       setNewStudentEmail('');
       setNewStudentPhone('');
-      fetchEleves();
-      fetchStats();
-      fetchLogs();
+      fetchEleves(true);
+      fetchStats(true);
+      fetchLogs(true);
     } catch (err: any) {
-      setFeedback({ type: 'error', text: err.message });
+      const msg = err?.message || 'Erreur lors de l\'inscription de l\'élève.';
+      setCreateStudentError(msg);
+      setFeedback({ type: 'error', text: msg });
+    } finally {
+      setIsCreatingStudent(false);
     }
   };
 
@@ -765,15 +796,14 @@ export const AutoEcoleDashboard: React.FC = () => {
         }),
       });
 
-      if (res.ok) {
-        setFeedback({ type: 'success', text: 'Informations de l\'élève mises à jour.' });
-        setSelectedEleveForEdit(null);
-        fetchEleves();
-        fetchStats();
-        fetchLogs();
-      }
-    } catch (e) {
-      console.error(e);
+      await parseJsonResponse(res);
+      setFeedback({ type: 'success', text: 'Informations de l\'élève mises à jour.' });
+      setSelectedEleveForEdit(null);
+      fetchEleves(true);
+      fetchStats(true);
+      fetchLogs(true);
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Erreur lors de la mise à jour de l\'élève.' });
     }
   };
 
@@ -787,13 +817,13 @@ export const AutoEcoleDashboard: React.FC = () => {
         headers: { Authorization: `Bearer ${token}` },
       });
 
-      if (res.ok) {
-        setFeedback({ type: 'success', text: 'Dossier élève supprimé.' });
-        fetchEleves();
-        fetchStats();
-      }
-    } catch (e) {
-      console.error(e);
+      await parseJsonResponse(res);
+      setFeedback({ type: 'success', text: 'Dossier élève supprimé.' });
+      fetchEleves(true);
+      fetchStats(true);
+      fetchLogs(true);
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Erreur lors de la suppression de l\'élève.' });
     }
   };
 
@@ -1033,7 +1063,10 @@ export const AutoEcoleDashboard: React.FC = () => {
             </button>
 
             <button
-              onClick={() => setShowEleveModal(true)}
+              onClick={() => {
+                setCreateStudentError(null);
+                setShowEleveModal(true);
+              }}
               className="inline-flex items-center space-x-1.5 text-white text-xs font-bold px-4 py-2.5 rounded-xl shadow-xs transition hover:opacity-90"
               style={{ backgroundColor: primaryColor }}
             >
@@ -2425,6 +2458,13 @@ export const AutoEcoleDashboard: React.FC = () => {
           <div className="bg-white border border-slate-200 rounded-2xl max-w-lg w-full p-6 text-slate-900 space-y-4 shadow-2xl">
             <h3 className="text-lg font-black text-slate-900">{t('registerNewStudentModalTitle')}</h3>
 
+            {createStudentError && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold flex items-start space-x-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                <span>{createStudentError}</span>
+              </div>
+            )}
+
             <form onSubmit={handleCreateStudent} className="space-y-3 text-xs">
               <div>
                 <label className="block text-slate-700 font-bold mb-1">{t('studentFullNameRequired')}</label>
@@ -2502,7 +2542,7 @@ export const AutoEcoleDashboard: React.FC = () => {
                       .filter((p) => !p.typePermis || p.typePermis === newStudentTypePermis)
                       .map((p) => (
                         <option key={p._id} value={p._id}>
-                          {p.titre} ({p.modulesCount || p.moduleIds?.length || 0} {t('modulesCountSuffix')})
+                          {p.titreProgramme || p.titre} ({p.moduleCount ?? p.modulesCount ?? p.modules?.length ?? 0} {t('modulesCountSuffix')})
                         </option>
                       ))}
                   </select>
@@ -2537,16 +2577,22 @@ export const AutoEcoleDashboard: React.FC = () => {
               <div className="flex justify-end space-x-2 pt-4">
                 <button
                   type="button"
-                  onClick={() => setShowEleveModal(false)}
-                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl border border-slate-200"
+                  disabled={isCreatingStudent}
+                  onClick={() => {
+                    setCreateStudentError(null);
+                    setShowEleveModal(false);
+                  }}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 font-bold rounded-xl border border-slate-200"
                 >
                   {t('cancel')}
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-xs"
+                  disabled={isCreatingStudent}
+                  className="inline-flex items-center space-x-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold rounded-xl shadow-xs"
                 >
-                  {t('generateRegistrationBtn')}
+                  {isCreatingStudent && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{isCreatingStudent ? 'Enregistrement...' : t('generateRegistrationBtn')}</span>
                 </button>
               </div>
             </form>

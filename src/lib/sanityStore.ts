@@ -473,29 +473,39 @@ class InMemorySanityStore {
     }
   }
 
-  public async syncEleveToSanity(eleve: Eleve, user: User) {
+  private buildSanityEleveDoc(eleve: Eleve) {
+    return {
+      _id: eleve._id,
+      _type: 'eleve' as const,
+      user: this.toWeakRef(eleve.user),
+      autoEcole: this.toWeakRef(eleve.autoEcole),
+      codeEleveUnique: eleve.codeEleveUnique,
+      typePermis: eleve.typePermis,
+      ...(eleve.programmePermis ? { programmePermis: this.toWeakRef(eleve.programmePermis) } : {}),
+      dateDebutFormation: eleve.dateDebutFormation,
+      dateFinFormation: eleve.dateFinFormation,
+      isBlocked: eleve.isBlocked,
+      formationActive: eleve.formationActive,
+      progressionGlobal: eleve.progressionGlobal,
+      createdAt: eleve.createdAt,
+      updatedAt: eleve.updatedAt,
+    };
+  }
+
+  public async syncEleveToSanity(eleve: Eleve, user: User, throwOnError = false) {
     if (!liveSanityClient) return;
     try {
-      await liveSanityClient.createOrReplace(this.buildSanityUserDoc(user));
-
-      await liveSanityClient.createOrReplace({
-        _id: eleve._id,
-        _type: 'eleve',
-        user: this.toWeakRef(eleve.user),
-        autoEcole: this.toWeakRef(eleve.autoEcole),
-        codeEleveUnique: eleve.codeEleveUnique,
-        typePermis: eleve.typePermis,
-        programmePermis: this.toWeakRef(eleve.programmePermis),
-        dateDebutFormation: eleve.dateDebutFormation,
-        dateFinFormation: eleve.dateFinFormation,
-        isBlocked: eleve.isBlocked,
-        formationActive: eleve.formationActive,
-        progressionGlobal: eleve.progressionGlobal,
-        createdAt: eleve.createdAt,
-        updatedAt: eleve.updatedAt,
-      });
+      await liveSanityClient
+        .transaction()
+        .createOrReplace(this.buildSanityUserDoc(user))
+        .createOrReplace(this.buildSanityEleveDoc(eleve))
+        .commit();
+      this.lastSyncTimestamp = Date.now();
     } catch (err) {
       console.warn('Sanity mutation sync warning (eleve/user):', err);
+      if (throwOnError) {
+        throw err;
+      }
     }
   }
 
@@ -756,7 +766,9 @@ class InMemorySanityStore {
           });
       }
 
-      if (remoteLogs && remoteLogs.length > 0) this.logs = remoteLogs;
+      if (remoteLogs && remoteLogs.length > 0) {
+        this.logs = [...remoteLogs].sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+      }
 
       if (remoteCertificats && remoteCertificats.length > 0) {
         this.certificats = remoteCertificats.filter((c) => {
